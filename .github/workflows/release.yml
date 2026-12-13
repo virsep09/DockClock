@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'V*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v', 'V')
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Tag must look like v1.2.3 (got $env:GITHUB_REF_NAME)"
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./pack.ps1 -Version $version
+          if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/DockClock-Setup-*.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

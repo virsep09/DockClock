@@ -1,8 +1,10 @@
-; DockClock installer script (Inno Setup 6/7)
-; Build: ..\pack.ps1   (or run ISCC.exe DockClock.iss directly)
+﻿; DockClock installer script (Inno Setup 6/7)
+; Build: ..\pack.ps1   (or run ISCC.exe /DAppVersion=1.0.0 DockClock.iss directly)
 
 #define AppName "飞智底座时钟"
-#define AppVersion "1.0"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define AppPublisher "DockClock"
 #define AppExe "DockClock.exe"
 
@@ -12,15 +14,20 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion=1.0.0.0
+AppPublisherURL=https://github.com/virsep09/DockClock
+AppSupportURL=https://github.com/virsep09/DockClock/issues
+AppUpdatesURL=https://github.com/virsep09/DockClock/releases
+VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} 安装程序
 VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\DockClock
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=no
 AllowNoIcons=yes
+UninstallFilesDir={app}\uninstall
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
@@ -43,30 +50,72 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 [Files]
 Source: "..\DockClock.build.exe"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion restartreplace
 Source: "..\app.ico"; DestDir: "{app}"; Flags: ignoreversion
+; The launcher lives inside {app} but is marked uninsneveruninstall; it deletes the
+; remaining folder itself after Inno's uninstaller exits, avoiding a locked file.
+Source: "..\DockClockUninstall.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
+
+; Old versions kept their uninstaller in the application root; move it out of sight.
+[InstallDelete]
+Type: files; Name: "{app}\unins000.exe"
+Type: files; Name: "{app}\unins000.dat"
+Type: files; Name: "{app}\unins000.msg"
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\app.ico"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
-Name: "{group}\卸载{#AppName}"; Filename: "{uninstallexe}"
+Name: "{group}\卸载{#AppName}"; Filename: "{app}\DockClockUninstall.exe"; IconFilename: "{app}\app.ico"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "现在启动{#AppName}"; Flags: nowait postinstall skipifsilent
-
-; Uninstalling removes the whole installation folder, including settings and logs
-; that the program created at runtime.
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}"
 
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'FlydigiDockClock';
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{5C3E9A17-7B4D-4A62-9F31-8E2C5D7A1B04}_is1';
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
 begin
   Result := '';
   if CheckForMutexes('FlydigiDockClock_Single') then
-    Result := '检测到飞智底座时钟正在运行，请先右键通知区域图标退出程序，再继续安装。';
+  begin
+    if MsgBox('检测到飞智底座时钟正在运行。' + #13#10 + #13#10 +
+              '安装程序需要先关闭它。是否立即关闭并继续安装？',
+              mbConfirmation, MB_YESNO) = IDYES then
+    begin
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM DockClock.exe /F', '',
+           SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(800);
+      if CheckForMutexes('FlydigiDockClock_Single') then
+        Result := '无法关闭正在运行的飞智底座时钟，请手动退出后重试。';
+    end
+    else
+      Result := '安装已取消：请先退出飞智底座时钟。';
+  end;
+end;
+
+// Inno writes the Add/Remove Programs entry during installation. Override its
+// uninstall command after setup so Windows always goes through our TEMP-safe launcher.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  RootKey: Integer;
+  Launcher: String;
+begin
+  if CurStep = ssDone then
+  begin
+    if IsAdminInstallMode then RootKey := HKEY_LOCAL_MACHINE
+    else RootKey := HKEY_CURRENT_USER;
+    Launcher := ExpandConstant('{app}\DockClockUninstall.exe');
+    try
+      RegWriteStringValue(RootKey, UninstallKey, 'UninstallString', '"' + Launcher + '"');
+      RegWriteStringValue(RootKey, UninstallKey, 'QuietUninstallString', '"' + Launcher + '" /SILENT');
+      RegWriteStringValue(RootKey, UninstallKey, 'InstallLocation', ExpandConstant('{app}'));
+      RegWriteStringValue(RootKey, UninstallKey, 'DisplayIcon', ExpandConstant('{app}\app.ico'));
+    except
+    end;
+  end;
 end;
 
 // Runs before the uninstaller touches any file: refuse to continue while the app is up.

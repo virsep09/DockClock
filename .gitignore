@@ -2,6 +2,7 @@
 *.exe
 *.pdb
 dist/
+obj/
 
 # Runtime data produced by the app
 DockClock.ini

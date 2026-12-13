@@ -27,7 +27,6 @@ namespace DockClock
         bool _present;
         bool _clockChanged;
         bool _closing;
-        bool _exit;
         bool _updatingAuto;
         bool _balloonShown;
         double _nextPresenceCheck;
@@ -35,6 +34,15 @@ namespace DockClock
         double _durationSec = 35;
         int _brightness = 70;
         bool _autoStartRequested = true;
+        bool _autoUpdate = true;
+        bool _updateChecking;
+        bool _downloading;
+        bool _hasDownloaded;
+        string _skippedVersion = "";
+        string _installerPath;
+        double _nextUpdateCheck;
+        UpdateInfo _update;
+        CancellationTokenSource _downloadCancel;
 
         System.Windows.Forms.Timer _uiTimer;
         NotifyIcon _tray;
@@ -45,11 +53,15 @@ namespace DockClock
         Label _lblNext;
         Label _lblBrightValue;
         Label _lblAutoState;
+        Label _lblUpdate;
         SlimSlider _sliderBright;
         ToggleSwitch _toggleAuto;
         AccentButton _btnSync;
         AccentButton _btnHide;
+        AccentButton _btnUpdate;
         TextBox _logBox;
+        ToolTip _updateTip;
+        ToolStripMenuItem _trayUpdate;
 
         public MainForm(bool startInTray)
         {
@@ -82,16 +94,16 @@ namespace DockClock
             Controls.Add(_lblNext);
 
             CardPanel previewCard = new CardPanel();
-            previewCard.SetBounds(24, 96, 512, 300);
+            previewCard.SetBounds(24, 96, 512, 244);
             Controls.Add(previewCard);
             _preview = new PreviewPanel();
-            _preview.SetBounds(8, 8, 496, 284);
+            _preview.SetBounds(8, 8, 496, 228);
             _preview.BackColor = Theme.Surface;
             _preview.Paint += PaintPreview;
             previewCard.Controls.Add(_preview);
 
             Panel legend = new Panel();
-            legend.SetBounds(24, 408, 512, 22);
+            legend.SetBounds(24, 352, 512, 22);
             legend.BackColor = Theme.Bg;
             Controls.Add(legend);
             AddDot(legend, 0, Theme.Hour);
@@ -107,7 +119,7 @@ namespace DockClock
             legend.Controls.Add(points);
 
             CardPanel controls = new CardPanel();
-            controls.SetBounds(24, 444, 512, 136);
+            controls.SetBounds(24, 388, 512, 192);
             Controls.Add(controls);
 
             Label brightLabel = Inside(controls, 24, 26, 60, 26, "亮度", 9f, false);
@@ -135,6 +147,17 @@ namespace DockClock
             _toggleAuto.SetBounds(452, 84, 48, 26);
             _toggleAuto.CheckedChanged += AutoChanged;
             controls.Controls.Add(_toggleAuto);
+
+            _lblUpdate = Inside(controls, 24, 146, 340, 30, "当前版本 " + AppInfo.Version, 8.5f, false);
+            _lblUpdate.ForeColor = Theme.TextDim;
+            _lblUpdate.AutoEllipsis = true;
+            _btnUpdate = new AccentButton();
+            _btnUpdate.Text = "检查更新";
+            _btnUpdate.SetBounds(376, 142, 112, 30);
+            _btnUpdate.Click += delegate { OnUpdateButton(); };
+            controls.Controls.Add(_btnUpdate);
+            _updateTip = new ToolTip();
+            _updateTip.SetToolTip(_lblUpdate, "启动后自动检查 GitHub 发布页，每 6 小时检查一次");
 
             _btnSync = new AccentButton();
             _btnSync.Primary = true;
@@ -169,6 +192,7 @@ namespace DockClock
             _schedule.Reset(now);
             _present = HidDock.IsPresent();
             _nextPresenceCheck = _elapsed.Elapsed.TotalSeconds + 5;
+            _nextUpdateCheck = _elapsed.Elapsed.TotalSeconds + 5;
             _uiTimer = new System.Windows.Forms.Timer();
             _uiTimer.Interval = 500;
             _uiTimer.Tick += UiTick;
@@ -243,6 +267,19 @@ namespace DockClock
         [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "DestroyIcon")]
         static extern bool DestroyIcon32(IntPtr icon);
 
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int RegisterWindowMessage(string message);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool ShowWindow(IntPtr window, int command);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr window);
+
+        const int SwRestore = 9;
+
+        static readonly int TaskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
+
         void BuildTray()
         {
             _tray = new NotifyIcon();
@@ -251,10 +288,16 @@ namespace DockClock
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("打开时钟", null, delegate { RestoreWindow(); });
             menu.Items.Add("立即同步", null, delegate { RequestManualSync(); });
+            _trayUpdate = new ToolStripMenuItem("检查更新", null, delegate { RestoreWindow(); OnUpdateButton(); });
+            menu.Items.Add(_trayUpdate);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出程序", null, delegate { ExitApp(); });
             _tray.ContextMenuStrip = menu;
-            _tray.MouseDoubleClick += delegate (object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) RestoreWindow(); };
+            _tray.MouseClick += delegate (object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) RestoreWindow();
+            };
+            _tray.BalloonTipClicked += delegate { RestoreWindow(); ShowUpdatePrompt(); };
             _tray.Visible = true;
         }
 
@@ -267,25 +310,25 @@ namespace DockClock
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            if (WindowState == FormWindowState.Minimized && _tray != null) HideToTray();
+            if (!_closing && WindowState == FormWindowState.Minimized && _tray != null) HideToTray();
         }
 
         protected override void WndProc(ref Message message)
         {
             if (message.Msg == 0x001E) _clockChanged = true; // WM_TIMECHANGE
+            // Explorer broadcasts this after a restart; without re-adding the icon the
+            // notification-area entry silently disappears.
+            if (message.Msg == TaskbarCreatedMessage) RefreshTrayIcon();
             base.WndProc(ref message);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!_exit && e.CloseReason == CloseReason.UserClosing)
-            {
-                e.Cancel = true;
-                HideToTray();
-                return;
-            }
+            // The title-bar X (and Alt+F4) exits the program. Only minimizing keeps
+            // it alive in the notification area.
             _closing = true;
             if (_upload != null) _upload.Cancel();
+            if (_downloadCancel != null) _downloadCancel.Cancel();
             if (_uiTimer != null) _uiTimer.Dispose();
             if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
             if (_icon != null) _icon.Dispose();
@@ -295,7 +338,6 @@ namespace DockClock
         void HideToTray()
         {
             Hide();
-            ShowInTaskbar = false;
             if (_tray != null && !_balloonShown && !_startInTray)
             {
                 _tray.ShowBalloonTip(1600, "底座时钟", "已在通知区域继续运行", ToolTipIcon.None);
@@ -303,23 +345,32 @@ namespace DockClock
             }
         }
 
+        void RefreshTrayIcon()
+        {
+            if (_closing || _tray == null || _icon == null) return;
+            _tray.Icon = _icon;
+            _tray.Visible = false;
+            _tray.Visible = true;
+        }
+
         void RestoreWindow()
         {
+            if (_closing) return;
             ShowInTaskbar = true;
-            WindowState = FormWindowState.Normal;
             Show();
+            WindowState = FormWindowState.Normal;
+            ShowWindow(Handle, SwRestore);
+            // A tray click does not always grant foreground rights. Bring the window
+            // above other windows even when Windows refuses Activate().
+            TopMost = true;
+            TopMost = false;
             BringToFront();
             Activate();
+            SetForegroundWindow(Handle);
         }
 
         void ExitApp()
         {
-            if (_syncing)
-            {
-                MessageBox.Show("正在向底座传输动画，请稍候再退出。", "底座时钟", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            _exit = true;
             Close();
         }
 
@@ -384,6 +435,302 @@ namespace DockClock
             Log(enabled ? "开机自启已开启" : "开机自启已关闭");
         }
 
+        void OnUpdateButton()
+        {
+            if (_downloading)
+            {
+                if (_downloadCancel != null) _downloadCancel.Cancel();
+                return;
+            }
+            if (_hasDownloaded && _installerPath != null)
+            {
+                InstallDownloaded();
+                return;
+            }
+            if (_update != null)
+            {
+                ShowUpdatePrompt();
+                return;
+            }
+            StartUpdateCheck(true);
+        }
+
+        void StartUpdateCheck(bool manual)
+        {
+            if (_updateChecking || _downloading || _closing) return;
+            _updateChecking = true;
+            SetUpdateStatus("正在检查更新…", Theme.TextDim);
+            _btnUpdate.Text = "检查中…";
+            _btnUpdate.Invalidate();
+
+            Thread worker = new Thread(new ThreadStart(delegate
+            {
+                string error;
+                UpdateInfo found = null;
+                try { found = Updater.Check(out error); }
+                catch (Exception ex) { error = "检查更新失败：" + ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(delegate { OnUpdateChecked(manual, found, error); }));
+                }
+                catch { }
+            }));
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        void OnUpdateChecked(bool manual, UpdateInfo found, string error)
+        {
+            _updateChecking = false;
+            if (_closing || IsDisposed) return;
+            _nextUpdateCheck = _elapsed.Elapsed.TotalSeconds + (error != null ? 30 * 60 : 6 * 3600);
+            _btnUpdate.Invalidate();
+
+            if (error != null)
+            {
+                SetUpdateStatus("检查更新失败 · 点击重试", Theme.Warning);
+                _btnUpdate.Text = "重试";
+                Log("检查更新失败：" + error);
+                if (manual) MessageBox.Show(error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            if (found == null)
+            {
+                _update = null;
+                SetUpdateStatus("当前版本 " + AppInfo.Version + " · 已是最新", Theme.TextDim);
+                _btnUpdate.Text = "检查更新";
+                UpdateTrayText();
+                Log("检查更新：已是最新版本");
+                if (manual)
+                    MessageBox.Show("当前已是最新版本（" + AppInfo.Version + "）。", "检查更新",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (_update != null && found.Version != _update.Version)
+            {
+                _hasDownloaded = false;
+                _installerPath = null;
+            }
+            _update = found;
+            SetUpdateStatus("发现新版本 " + found.Tag + " · 点击更新", Theme.Accent);
+            _btnUpdate.Text = found.HasInstaller ? "立即更新" : "打开发布页";
+            UpdateTrayText();
+            Log("发现新版本 " + found.Tag + (found.HasInstaller ? "，安装包 " + found.AssetName : "，暂无安装包"));
+
+            if (manual)
+            {
+                ShowUpdatePrompt();
+                return;
+            }
+
+            // The automatic check should never steal focus from the tray. If the
+            // window is already open, show the dialog; otherwise use a balloon.
+            bool skipped = found.Version.ToString() == _skippedVersion;
+            if (!skipped)
+            {
+                if (Visible && WindowState != FormWindowState.Minimized)
+                    ShowUpdatePrompt();
+                else if (_tray != null)
+                    _tray.ShowBalloonTip(4000, "发现新版本 " + found.Tag,
+                        found.HasInstaller ? "点击通知区域图标，一键下载并安装" : "点击通知区域图标查看发布页面",
+                        ToolTipIcon.Info);
+            }
+        }
+
+        void ShowUpdatePrompt()
+        {
+            if (_update == null || _closing) return;
+            using (UpdateDialog dialog = new UpdateDialog(_update))
+            {
+                dialog.ShowDialog(this);
+                if (dialog.Choice == UpdateDialog.UpdateChoice.Skip)
+                {
+                    _skippedVersion = _update.Version.ToString();
+                    SaveSettings();
+                    SetUpdateStatus("已跳过 " + _update.Tag + " · 可手动更新", Theme.TextDim);
+                    Log("已跳过版本 " + _update.Tag);
+                    return;
+                }
+                if (dialog.Choice == UpdateDialog.UpdateChoice.Install)
+                    BeginUpdateInstall();
+            }
+        }
+
+        void BeginUpdateInstall()
+        {
+            if (_update == null || _closing) return;
+            if (_hasDownloaded && _installerPath != null)
+            {
+                InstallDownloaded();
+                return;
+            }
+
+            if (!Updater.IsInstalledCopy(Application.ExecutablePath))
+            {
+                if (MessageBox.Show("当前运行的是免安装版本，自动安装会装到默认目录。\n\n是否打开 GitHub 发布页面手动下载？",
+                    "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    Updater.OpenPage(_update.PageUrl);
+                return;
+            }
+
+            if (!_update.HasInstaller)
+            {
+                if (MessageBox.Show("这个版本还没有上传安装包。\n\n是否打开 GitHub 发布页面？",
+                    "检查更新", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                    Updater.OpenPage(_update.PageUrl);
+                return;
+            }
+
+            StartDownload();
+        }
+
+        void StartDownload()
+        {
+            UpdateInfo info = _update;
+            if (info == null || !info.HasInstaller) return;
+
+            string directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DockClock", "Updates");
+            string fileName = Path.GetFileName(info.AssetName);
+            if (string.IsNullOrEmpty(fileName)) fileName = "DockClock-Setup-" + info.Version + ".exe";
+            string destination = Path.Combine(directory, fileName);
+
+            _hasDownloaded = false;
+            _installerPath = null;
+            _downloading = true;
+            _downloadCancel = new CancellationTokenSource();
+            CancellationTokenSource cancel = _downloadCancel;
+            SetUpdateStatus("正在下载 " + info.Tag + " · 0%", Theme.Accent);
+            _btnUpdate.Text = "取消下载";
+            _btnUpdate.Invalidate();
+
+            Thread worker = new Thread(new ThreadStart(delegate
+            {
+                string error = null;
+                try
+                {
+                    Updater.Download(info, destination,
+                        delegate (int percent) { ReportDownload(percent, info); }, cancel.Token);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { error = ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        OnDownloadFinished(info, destination, error, cancel.IsCancellationRequested);
+                    }));
+                }
+                catch { }
+            }));
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        void ReportDownload(int percent, UpdateInfo info)
+        {
+            if (_closing || IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (_closing || !_downloading) return;
+                    SetUpdateStatus("正在下载 " + info.Tag + " · " + percent + "%", Theme.Accent);
+                }));
+            }
+            catch { }
+        }
+
+        void OnDownloadFinished(UpdateInfo info, string path, string error, bool cancelled)
+        {
+            _downloading = false;
+            if (_downloadCancel != null)
+            {
+                _downloadCancel.Dispose();
+                _downloadCancel = null;
+            }
+            if (_closing || IsDisposed) return;
+            _btnUpdate.Invalidate();
+
+            if (cancelled)
+            {
+                SetUpdateStatus("已取消下载 · 点击重试", Theme.TextDim);
+                _btnUpdate.Text = "立即更新";
+                Log("已取消下载更新");
+                return;
+            }
+
+            if (error != null)
+            {
+                SetUpdateStatus("下载失败 · 点击重试", Theme.Warning);
+                _btnUpdate.Text = "重试";
+                Log("下载更新失败：" + error);
+                MessageBox.Show("下载更新失败：" + error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _hasDownloaded = true;
+            _installerPath = path;
+            SetUpdateStatus("新版本 " + info.Tag + " 已下载 · 点击安装", Theme.Accent);
+            _btnUpdate.Text = "安装更新";
+            UpdateTrayText();
+            Log("更新安装包已下载：" + path);
+
+            if (MessageBox.Show("新版本 " + info.Tag + " 已下载完成。\n\n现在退出程序并安装吗？", "检查更新",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                InstallDownloaded();
+        }
+
+        void InstallDownloaded()
+        {
+            if (!_hasDownloaded || string.IsNullOrEmpty(_installerPath) || !File.Exists(_installerPath))
+            {
+                _hasDownloaded = false;
+                _installerPath = null;
+                SetUpdateStatus("安装包不存在 · 请重新下载", Theme.Warning);
+                _btnUpdate.Text = _update == null ? "检查更新" : "立即更新";
+                return;
+            }
+            if (!Updater.IsInstalledCopy(Application.ExecutablePath))
+            {
+                MessageBox.Show("当前运行的是免安装版本，不能自动覆盖安装。\n请先运行安装版，或手动打开下载页面。",
+                    "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (_syncing && MessageBox.Show("正在向底座传输动画，安装会中断本次传输。\n\n继续安装吗？", "检查更新",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                return;
+
+            Log("启动更新安装程序，退出当前版本");
+            int processId = System.Diagnostics.Process.GetCurrentProcess().Id;
+            if (!Updater.LaunchInstallerAfterExit(_installerPath, processId))
+            {
+                MessageBox.Show("无法启动安装程序，请手动运行：\n" + _installerPath, "检查更新",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            Close();
+        }
+
+        void SetUpdateStatus(string text, Color color)
+        {
+            if (_lblUpdate == null) return;
+            _lblUpdate.Text = text;
+            _lblUpdate.ForeColor = color;
+            if (_updateTip != null) _updateTip.SetToolTip(_lblUpdate, text);
+        }
+
+        void UpdateTrayText()
+        {
+            if (_trayUpdate == null) return;
+            if (_hasDownloaded) _trayUpdate.Text = "安装新版本";
+            else if (_update != null)
+                _trayUpdate.Text = _update.HasInstaller ? "下载并安装 " + _update.Tag : "查看新版本 " + _update.Tag;
+            else _trayUpdate.Text = "检查更新";
+        }
+
         void ObserveClock(DateTime now, double elapsed)
         {
             bool jumped = _schedule.Observe(now, elapsed);
@@ -422,6 +769,11 @@ namespace DockClock
             DispatchSync(now);
             UpdateChrome();
             if (elapsed >= _nextAutoCheck) RefreshAutoStart();
+            if (_autoUpdate && elapsed >= _nextUpdateCheck && !_updateChecking && !_downloading && !_hasDownloaded && !_closing)
+            {
+                _nextUpdateCheck = elapsed + 6 * 3600;
+                StartUpdateCheck(false);
+            }
         }
 
         void UpdateChrome()
@@ -433,7 +785,8 @@ namespace DockClock
             _lblDevice.ForeColor = _present ? Theme.Accent : Theme.Warning;
             string mode = _syncing ? "正在传输" : _schedule.HasCoverage(now) ? "底座自动走时" : "每分钟同步";
             _lblNext.Text = mode + " · 下次校准 " + _schedule.Boundary.ToString("HH:mm");
-            if (_tray != null) _tray.Text = "底座时钟 " + clock;
+            string trayText = "底座时钟 " + clock;
+            if (_tray != null && _tray.Text != trayText) _tray.Text = trayText;
             if (_preview != null) _preview.Invalidate();
         }
 
@@ -612,6 +965,8 @@ namespace DockClock
                     int number;
                     if (pair[0].Trim() == "brightness" && int.TryParse(value, out number) && number >= 10 && number <= 100) _brightness = number;
                     else if (pair[0].Trim() == "autostart") _autoStartRequested = value != "0";
+                    else if (pair[0].Trim() == "updatecheck") _autoUpdate = value != "0";
+                    else if (pair[0].Trim() == "skippedversion") _skippedVersion = value;
                     else if (pair[0].Trim() == "uploadseconds")
                     {
                         double seconds;
@@ -631,6 +986,8 @@ namespace DockClock
                 File.WriteAllText(IniPath, "# DockClock settings" + Environment.NewLine +
                     "brightness=" + _brightness + Environment.NewLine +
                     "autostart=" + (_autoStartRequested ? "1" : "0") + Environment.NewLine +
+                    "updatecheck=" + (_autoUpdate ? "1" : "0") + Environment.NewLine +
+                    "skippedversion=" + _skippedVersion + Environment.NewLine +
                     "uploadseconds=" + _durationSec.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + Environment.NewLine,
                     Encoding.UTF8);
             }
