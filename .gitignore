@@ -1,0 +1,19 @@
+# Build outputs
+*.exe
+*.pdb
+dist/
+
+# Runtime data produced by the app
+DockClock.ini
+DockClock.log
+DockClock.crash.log
+
+# Local preview images
+preview*.png
+!docs/preview.png
+
+# Windows / editor noise
+Thumbs.db
+desktop.ini
+.vs/
+*.user
